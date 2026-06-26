@@ -25,15 +25,41 @@ namespace ApiMovil.Controllers
         {
             try
             {
-                var marcaciones = await _context.Marcaciones
+                var marcacionesRaw = await _context.Marcaciones
                     .Include(m => m.Empleado)
+                    .Where(m => m.Estado == true)
                     .AsNoTracking()
                     .OrderByDescending(m => m.Fecha)
-                    .ThenByDescending(m => m.HoraEntrada)
-                    .Take(limit) // Limitamos para mejorar performance
                     .ToListAsync();
 
-                return Ok(marcaciones);
+                // Agrupamos por Empleado y Fecha para mostrar "Una sola línea" por día consolidada
+                var agrupado = marcacionesRaw
+                    .GroupBy(m => new { m.IdEmpleado, FechaStr = m.Fecha.ToString("yyyy-MM-dd") })
+                    .Select(g => new {
+                        IdMarcacion = g.First().IdMarcacion,
+                        IdEmpleado = g.Key.IdEmpleado,
+                        Fecha = g.Key.FechaStr,
+                        // Consolidamos los tiempos: tomamos la primera entrada y la última salida del día
+                        HoraEntrada = g.Where(x => x.HoraEntrada.HasValue).OrderBy(x => x.HoraEntrada).Select(x => x.HoraEntrada.ToString()).FirstOrDefault(),
+                        InicioDescanso = g.Where(x => x.InicioDescanso.HasValue).OrderBy(x => x.InicioDescanso).Select(x => x.InicioDescanso.ToString()).FirstOrDefault(),
+                        FinDescanso = g.Where(x => x.FinDescanso.HasValue).OrderBy(x => x.FinDescanso).Select(x => x.FinDescanso.ToString()).FirstOrDefault(),
+                        HoraSalida = g.Where(x => x.HoraSalida.HasValue).OrderByDescending(x => x.HoraSalida).Select(x => x.HoraSalida.ToString()).FirstOrDefault(),
+                        Latitud = g.FirstOrDefault(x => x.Latitud != null)?.Latitud,
+                        Longitud = g.FirstOrDefault(x => x.Longitud != null)?.Longitud,
+                        Foto = g.FirstOrDefault(x => !string.IsNullOrEmpty(x.Foto))?.Foto,
+                        Empleado = g.First().Empleado == null ? null : new {
+                            g.First().Empleado.IdEmpleado,
+                            g.First().Empleado.Nombres,
+                            g.First().Empleado.Apellidos,
+                            g.First().Empleado.DNI
+                        },
+                        Estado = true
+                    })
+                    .OrderByDescending(x => x.Fecha)
+                    .Take(limit)
+                    .ToList();
+
+                return Ok(agrupado);
             }
             catch (Exception ex)
             {
@@ -41,7 +67,6 @@ namespace ApiMovil.Controllers
             }
         }
 
-        // 🚀 MÉTODO OPTIMIZADO: Detecta automáticamente Entrada o Salida desde el Móvil
         [HttpPost]
         public async Task<IActionResult> PostMarcacion([FromBody] Marcacion marcacion)
         {
@@ -52,94 +77,27 @@ namespace ApiMovil.Controllers
 
             try
             {
-                // 1. Buscamos si el empleado ya inició jornada el día de hoy
-                var marcacionExistente = await _context.Marcaciones
-                    .FirstOrDefaultAsync(m => m.IdEmpleado == marcacion.IdEmpleado && m.Fecha.Date == marcacion.Fecha.Date);
+                var zonaLima = GetZonaHorariaLima();
+                var ahoraLima = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zonaLima).DateTime;
+                var fechaRecibida = marcacion.Fecha == default ? ahoraLima : marcacion.Fecha;
 
-                // ==========================================
-                // CASO A: ENTRADA (No hay marcas hoy)
-                // ==========================================
-                if (marcacionExistente == null)
+                marcacion.Fecha = fechaRecibida.Date;
+
+                if (marcacion.Tipo.HasValue)
                 {
-                    _context.Marcaciones.Add(marcacion);
-                    await _context.SaveChangesAsync();
-                    return Ok(new { mensaje = "Entrada registrada correctamente." });
+                    var horaMarcacion = fechaRecibida.TimeOfDay == TimeSpan.Zero ? ahoraLima.TimeOfDay : fechaRecibida.TimeOfDay;
+
+                    if (marcacion.Tipo == 1) marcacion.HoraEntrada = horaMarcacion;
+                    else if (marcacion.Tipo == 2) marcacion.InicioDescanso = horaMarcacion;
+                    else if (marcacion.Tipo == 3) marcacion.FinDescanso = horaMarcacion;
+                    else if (marcacion.Tipo == 4) marcacion.HoraSalida = horaMarcacion;
                 }
 
-                // ==========================================
-                // CASO B: SALIDA (Ya registró entrada hoy)
-                // ==========================================
-                else
-                {
-                    if (marcacionExistente.HoraSalida != null)
-                    {
-                        return BadRequest("El trabajador ya cuenta con un registro completo de Entrada y Salida para hoy.");
-                    }
+                marcacion.Estado = true; // Aseguramos que sea visible
+                _context.Marcaciones.Add(marcacion);
+                await _context.SaveChangesAsync();
 
-                    // Obtener la hora y fecha actuales del sistema
-                    DateTime fechaHoy = DateTime.Now;
-                    TimeSpan horaActualMarcacion = marcacion.HoraEntrada ?? fechaHoy.TimeOfDay;
-
-                    // 1. Buscar la Planificación ACTIVA del empleado para la fecha actual
-                    var planificacion = await _context.Planificaciones
-                        .FirstOrDefaultAsync(p => p.IdEmpleado == marcacion.IdEmpleado
-                                               && fechaHoy.Date >= p.FechaInicio.Date
-                                               && fechaHoy.Date <= p.FechaFin.Date);
-
-                    if (planificacion != null)
-                    {
-                        // 2. Buscar el Turno asociado a la planificación incluyendo sus horarios
-                        var turno = await _context.Turnos
-                        .FirstOrDefaultAsync(t => t.IdTurno == planificacion.IdTurno && t.Estado == true);
-
-                        if (turno != null)
-                        {
-                            // 3. Determinar qué horario toca según el día de la semana de HOY
-                            int? idHorarioDelDia = fechaHoy.DayOfWeek switch
-                            {
-                                DayOfWeek.Monday => turno.IdHorarioLunes,
-                                DayOfWeek.Tuesday => turno.IdHorarioMartes,
-                                DayOfWeek.Wednesday => turno.IdHorarioMiercoles,
-                                DayOfWeek.Thursday => turno.IdHorarioJueves,
-                                DayOfWeek.Friday => turno.IdHorarioViernes,
-                                DayOfWeek.Saturday => turno.IdHorarioSabado,
-                                DayOfWeek.Sunday => turno.IdHorarioDomingo,
-                                _ => null
-                            };
-
-                            // 4. Si hay un horario asignado para este día de la semana, buscamos sus detalles
-                            if (idHorarioDelDia.HasValue)
-                            {
-                                var horario = await _context.Horarios
-                                .FirstOrDefaultAsync(h => h.IdHorario == idHorarioDelDia.Value && h.Estado == true);
-
-                                if (horario != null)
-                                {
-                                    TimeSpan horaInicioRefrigerio = horario.HoraRefrigerio ?? TimeSpan.Zero;
-                                    TimeSpan horaFinRefrigerio = horario.HoraFinRefrigerio ?? TimeSpan.Zero;
-
-                                    if (horaActualMarcacion > horaFinRefrigerio)
-                                    {
-                                        marcacionExistente.InicioDescanso = horaInicioRefrigerio;
-                                        marcacionExistente.FinDescanso = horaFinRefrigerio;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    marcacionExistente.HoraSalida = horaActualMarcacion;
-
-                    if (!string.IsNullOrEmpty(marcacion.Foto))
-                    {
-                        marcacionExistente.Foto = marcacion.Foto;
-                    }
-
-                    _context.Entry(marcacionExistente).State = EntityState.Modified;
-                    await _context.SaveChangesAsync();
-
-                    return Ok(new { mensaje = "Salida y refrigerio automático validados con éxito." });
-                }
+                return Ok(new { mensaje = "Marcación registrada correctamente como nuevo registro." });
             }
             catch (Exception ex)
             {
@@ -176,6 +134,7 @@ namespace ApiMovil.Controllers
         {
             var marcaciones = await _context.Marcaciones
                 .Include(m => m.Empleado)
+                .Where(m => m.Estado == true)
                 .AsNoTracking()
                 .ToListAsync();
 
@@ -200,6 +159,18 @@ namespace ApiMovil.Controllers
             }
             await _context.SaveChangesAsync();
             return Ok(new { mensaje = "Marcaciones masivas guardadas" });
+        }
+
+        private static TimeZoneInfo GetZonaHorariaLima()
+        {
+            try
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById("SA Pacific Standard Time");
+            }
+            catch (TimeZoneNotFoundException)
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById("America/Lima");
+            }
         }
     }
 }

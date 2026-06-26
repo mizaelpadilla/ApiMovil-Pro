@@ -29,6 +29,9 @@ namespace ApiMovil.Models
 
         public string? Foto { get; set; } // String Base64 para la foto del móvil
 
+        [NotMapped]
+        public int? Tipo { get; set; } // 1: Entrada, 2: Inicio Ref, 3: Fin Ref, 4: Salida
+
         public bool Estado { get; set; } = true;
 
         [ForeignKey("IdEmpleado")]
